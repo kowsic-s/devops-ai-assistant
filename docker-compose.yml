@@ -1,0 +1,17 @@
+services:
+  devops-bot:
+    build: .
+    env_file:
+      - .env
+    volumes:
+      - ${KUBECONFIG_HOST_DIR}:/root/.kube:ro
+      - ${USERPROFILE}/.aws:/root/.aws:ro
+    environment:
+      - KUBECONFIG=/root/.kube/config
+      - KUBE_CONTEXT=${KUBE_CONTEXT:-}
+      - KUBE_API_SERVER=${KUBE_API_SERVER:-}
+      - KUBE_SKIP_TLS_VERIFY=${KUBE_SKIP_TLS_VERIFY:-false}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    stdin_open: true
+    tty: true
