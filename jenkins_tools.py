@@ -3,14 +3,28 @@ import os
 import requests
 from requests.auth import HTTPBasicAuth
 from dotenv import load_dotenv
+from runtime_config import RUNTIME_CONFIG, build_jenkins_auth, update_jenkins
 
 load_dotenv()
 
+auth: HTTPBasicAuth | None = None
+
 def _jenkins_config() -> tuple[str, HTTPBasicAuth]:
-    url = os.getenv("JENKINS_URL", "http://localhost:8080")
-    user = os.getenv("JENKINS_USER", "admin")
-    token = os.getenv("JENKINS_TOKEN", "")
-    return url.rstrip("/"), HTTPBasicAuth(user, token)
+    return build_jenkins_auth()
+
+
+def configure_jenkins_runtime(url: str, user: str, token: str) -> dict:
+    """Update Jenkins runtime credentials without restarting the server."""
+    global auth
+    configured = update_jenkins(url, user, token)
+    auth = HTTPBasicAuth(configured["user"] or "admin", configured["token"] or "")
+    return {
+        "status": "configured",
+        "jenkins": {
+            "url": configured["url"],
+            "user": configured["user"],
+        },
+    }
 
 
 def _get(path: str) -> dict:

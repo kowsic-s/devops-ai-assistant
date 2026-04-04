@@ -3,6 +3,7 @@ import os
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 
 def _ensure_project_venv_python() -> None:
@@ -34,17 +35,36 @@ except ModuleNotFoundError as exc:
 
 from dotenv import load_dotenv, set_key
 from fastapi import FastAPI, UploadFile, File
+from fastapi.encoders import jsonable_encoder
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 load_dotenv()
 
 from bot import chat, conversation_history
-from tools import list_pods, list_namespaces, get_pod_status
-from aws_tools import list_ec2_instances, get_cloudwatch_alarms
-from jenkins_tools import list_jobs, get_failed_builds
+from tools import list_pods, list_namespaces, get_pod_status, configure_kubernetes_from_file
+from aws_tools import list_ec2_instances, get_cloudwatch_alarms, configure_aws_runtime
+from jenkins_tools import list_jobs, get_failed_builds, configure_jenkins_runtime
 from rag import load_runbooks, reload_runbooks as reload_rag_runbooks, collection
+from runtime_config import RUNTIME_CONFIG
 
 app = FastAPI()
+
+# ─── CORS Configuration ──────────────────────────────────
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",  # Vite dev server
+        "http://localhost:3000",  # Alternative dev port
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 ENV_FILE = Path(".env")
 
@@ -60,11 +80,22 @@ async def health():
 class ChatRequest(BaseModel):
     message: str
 
+
 @app.post("/chat")
 async def chat_endpoint(req: ChatRequest):
-    """Chat endpoint — requires authentication."""
-    reply = chat(req.message)
-    return {"reply": reply}
+    """Chat endpoint — returns structured response: {reply, steps, meta}."""
+    try:
+        response = chat(req.message)
+        return JSONResponse(content=jsonable_encoder(response))
+    except Exception as exc:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "reply": f"Chat processing error: {exc}",
+                "steps": [],
+                "meta": {"source": "system", "service": None}
+            },
+        )
 
 @app.get("/chat/history")
 async def get_history():
@@ -90,6 +121,17 @@ class Credentials(BaseModel):
     jenkins_user:  str = ""
     jenkins_token: str = ""
 
+
+class AwsCredentials(BaseModel):
+    aws_access_key: str = ""
+    aws_secret_key: str = ""
+    region: str = ""
+
+
+class KubernetesCredentialsResponse(BaseModel):
+    status: str
+    kubernetes: dict[str, Any]
+
 @app.post("/credentials")
 async def save_credentials(creds: Credentials):
     """Save credentials to .env file — reloads env so changes take effect immediately."""
@@ -103,26 +145,72 @@ async def save_credentials(creds: Credentials):
     # Reload env so the running process picks up new values
     load_dotenv(override=True)
 
-    # Reinitialise Jenkins client with new credentials
-    import jenkins_tools
-    from requests.auth import HTTPBasicAuth
-    jenkins_tools.JENKINS_URL   = os.getenv("JENKINS_URL")
-    jenkins_tools.JENKINS_USER  = os.getenv("JENKINS_USER")
-    jenkins_tools.JENKINS_TOKEN = os.getenv("JENKINS_TOKEN")
-    jenkins_tools.auth          = HTTPBasicAuth(
-        jenkins_tools.JENKINS_USER,
-        jenkins_tools.JENKINS_TOKEN
-    )
+    configure_jenkins_runtime(creds.jenkins_url, creds.jenkins_user, creds.jenkins_token)
 
-    return {"status": "saved"}
+    return {
+        "status": "saved",
+        "jenkins": {
+            "url": RUNTIME_CONFIG["jenkins"]["url"],
+            "user": RUNTIME_CONFIG["jenkins"]["user"],
+        },
+    }
 
 @app.get("/credentials")
 async def get_credentials():
     """Return current credentials — mask the token."""
     return {
-        "jenkins_url":   os.getenv("JENKINS_URL", ""),
-        "jenkins_user":  os.getenv("JENKINS_USER", ""),
-        "jenkins_token": "***" if os.getenv("JENKINS_TOKEN") else "",
+        "jenkins_url":   RUNTIME_CONFIG["jenkins"]["url"] or os.getenv("JENKINS_URL", ""),
+        "jenkins_user":  RUNTIME_CONFIG["jenkins"]["user"] or os.getenv("JENKINS_USER", ""),
+        "jenkins_token": "***" if (RUNTIME_CONFIG["jenkins"]["token"] or os.getenv("JENKINS_TOKEN")) else "",
+    }
+
+
+@app.post("/credentials/aws")
+async def save_aws_credentials(creds: AwsCredentials):
+    """Save AWS credentials and reinitialize AWS runtime configuration."""
+    if creds.aws_access_key:
+        set_key(ENV_FILE, "AWS_ACCESS_KEY_ID", creds.aws_access_key)
+        os.environ["AWS_ACCESS_KEY_ID"] = creds.aws_access_key
+    if creds.aws_secret_key:
+        set_key(ENV_FILE, "AWS_SECRET_ACCESS_KEY", creds.aws_secret_key)
+        os.environ["AWS_SECRET_ACCESS_KEY"] = creds.aws_secret_key
+    if creds.region:
+        set_key(ENV_FILE, "AWS_REGION", creds.region)
+        os.environ["AWS_REGION"] = creds.region
+
+    load_dotenv(override=True)
+    runtime_result = configure_aws_runtime(
+        creds.aws_access_key,
+        creds.aws_secret_key,
+        creds.region,
+    )
+
+    return {
+        "status": "saved",
+        "aws": runtime_result,
+    }
+
+
+@app.post("/credentials/kubernetes")
+async def save_kubernetes_credentials(kubeconfig: UploadFile = File(...)):
+    """Accept kubeconfig upload, save temporarily, and reinitialize Kubernetes clients."""
+    configs_dir = Path("configs")
+    configs_dir.mkdir(exist_ok=True)
+
+    kubeconfig_path = configs_dir / "kubeconfig.yaml"
+    data = await kubeconfig.read()
+    kubeconfig_path.write_bytes(data)
+
+    os.environ["KUBECONFIG"] = str(kubeconfig_path)
+    set_key(ENV_FILE, "KUBECONFIG", str(kubeconfig_path))
+
+    result = configure_kubernetes_from_file(str(kubeconfig_path))
+    if isinstance(result, dict) and result.get("error"):
+        return JSONResponse(status_code=400, content={"status": "error", "message": result})
+
+    return {
+        "status": "saved",
+        "kubernetes": result,
     }
 
 
@@ -154,27 +242,72 @@ async def test_kubernetes():
 
 @app.get("/status")
 async def get_status():
-    pods      = list_pods("default")
-    instances = list_ec2_instances()
-    alarms    = get_cloudwatch_alarms()
-    jobs      = list_jobs()
-    failed    = get_failed_builds()
+    def check_connection(check_fn):
+        try:
+            result = check_fn()
+            if isinstance(result, dict) and result.get("error"):
+                return "disconnected", result
+            return "connected", result
+        except Exception as exc:
+            return "disconnected", {"error": str(exc)}
+
+    jenkins_status, jobs = check_connection(list_jobs)
+    kubernetes_status, namespaces = check_connection(list_namespaces)
+    aws_status, instances = check_connection(list_ec2_instances)
+
+    pods = {"pods": []}
+    alarms = {"count": 0}
+    failed = {"count": 0}
+
+    if kubernetes_status == "connected":
+        try:
+            pods = list_pods("default")
+        except Exception as exc:
+            pods = {"error": str(exc), "pods": []}
+
+    if jenkins_status == "connected":
+        try:
+            failed = get_failed_builds()
+        except Exception as exc:
+            failed = {"error": str(exc), "count": 0}
+
+    if aws_status == "connected":
+        try:
+            alarms = get_cloudwatch_alarms()
+        except Exception as exc:
+            alarms = {"error": str(exc), "count": 0}
+
+    pod_items = pods.get("pods", []) if isinstance(pods, dict) else []
+    namespace_items = namespaces.get("namespaces", []) if isinstance(namespaces, dict) else []
+    job_count = jobs.get("count", 0) if isinstance(jobs, dict) else 0
+    failing_count = failed.get("count", 0) if isinstance(failed, dict) else 0
+    instance_count = instances.get("count", 0) if isinstance(instances, dict) else 0
+    alarm_count = alarms.get("count", 0) if isinstance(alarms, dict) else 0
 
     return {
-        "kubernetes": {
-            "pod_count":      len(pods.get("pods", [])),
-            "pods_with_restarts": len([
-                p for p in pods.get("pods", [])
-                if p.get("restarts", 0) > 0
-            ])
-        },
-        "aws": {
-            "instance_count": instances.get("count", 0),
-            "alarm_count":    alarms.get("count", 0),
-        },
-        "jenkins": {
-            "job_count":    jobs.get("count", 0),
-            "failing_count": failed.get("count", 0),
+        "jenkins": jenkins_status,
+        "kubernetes": kubernetes_status,
+        "aws": aws_status,
+        "details": {
+            "kubernetes": {
+                "connected": kubernetes_status == "connected",
+                "namespace_count": len(namespace_items),
+                "pod_count": len(pod_items),
+                "pods_with_restarts": len([
+                    p for p in pod_items
+                    if p.get("restarts", 0) > 0
+                ]),
+            },
+            "aws": {
+                "connected": aws_status == "connected",
+                "instance_count": instance_count,
+                "alarm_count": alarm_count,
+            },
+            "jenkins": {
+                "connected": jenkins_status == "connected",
+                "job_count": job_count,
+                "failing_count": failing_count,
+            },
         }
     }
 
@@ -207,23 +340,28 @@ async def upload_runbook(file: UploadFile = File(...)):
 
 @app.get("/runbooks")
 async def list_runbooks():
-    """List all runbooks and chunk count."""
+    """List runbooks with filename and chunk counts only (no content)."""
     runbooks_dir = Path("runbooks")
     files = list(runbooks_dir.glob("*.md")) if runbooks_dir.exists() else []
 
-    runbooks = []
-    for f in files:
-        stat = f.stat()
-        runbooks.append({
-            "name": f.name,
-            "size": stat.st_size,
-            "modified": int(stat.st_mtime),
-        })
+    chunk_counts: dict[str, int] = {f.name: 0 for f in files}
+
+    # Only fetch metadata from vector store; never expose document text.
+    try:
+        metadata_rows = collection.get(include=["metadatas"]).get("metadatas", [])
+        for meta in metadata_rows:
+            if isinstance(meta, dict):
+                source = meta.get("source")
+                if isinstance(source, str):
+                    chunk_counts[source] = chunk_counts.get(source, 0) + 1
+    except Exception:
+        pass
 
     return {
-        "files":  [f.name for f in files],
-        "runbooks": runbooks,
-        "chunks": collection.count()
+        "runbooks": [
+            {"filename": filename, "chunks": chunk_counts.get(filename, 0)}
+            for filename in sorted(chunk_counts.keys())
+        ]
     }
 
 

@@ -5,6 +5,7 @@ from typing import Optional, Tuple
 from kubernetes import client, config
 from kubernetes.config.config_exception import ConfigException
 from kubernetes.client.rest import ApiException
+from runtime_config import RUNTIME_CONFIG, update_kubernetes
 
 v1: Optional[client.CoreV1Api] = None
 apps_v1: Optional[client.AppsV1Api] = None
@@ -76,7 +77,7 @@ def _init_k8s_clients() -> Tuple[Optional[client.CoreV1Api], Optional[client.App
     if _k8s_init_error is not None:
         return None, None, _k8s_init_error
 
-    kubeconfig_path = os.getenv("KUBECONFIG")
+    kubeconfig_path = RUNTIME_CONFIG["kubernetes"]["kubeconfig_path"] or os.getenv("KUBECONFIG")
     kube_context = os.getenv("KUBE_CONTEXT") or None
     if kube_context is not None:
         kube_context = kube_context.strip() or None
@@ -119,6 +120,33 @@ def _init_k8s_clients() -> Tuple[Optional[client.CoreV1Api], Optional[client.App
         ),
     }
     return None, None, _k8s_init_error
+
+
+def configure_kubernetes_from_file(file_path: str, context: Optional[str] = None) -> dict:
+    """Load kubeconfig from file and refresh Kubernetes clients at runtime."""
+    global v1, apps_v1, _k8s_init_error, _k8s_config_source
+
+    try:
+        update_kubernetes(file_path)
+        config.load_kube_config(config_file=file_path, context=context)
+        _apply_runtime_overrides()
+        v1 = client.CoreV1Api()
+        apps_v1 = client.AppsV1Api()
+        _k8s_init_error = None
+        _k8s_config_source = f"kubeconfig:{file_path}"
+        os.environ["KUBECONFIG"] = file_path
+        return {"status": "configured", "source": _k8s_config_source}
+    except Exception as exc:
+        v1 = None
+        apps_v1 = None
+        _k8s_init_error = {
+            "error": "Kubernetes client initialization failed",
+            "error_type": "config",
+            "action": "configure_kubernetes_from_file",
+            "details": str(exc),
+            "kube_config_source": file_path,
+        }
+        return _k8s_init_error
 
 
 def list_pods(namespace: str) -> dict:

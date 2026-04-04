@@ -2,10 +2,24 @@
 import boto3
 import os
 from datetime import datetime, timedelta
+from runtime_config import RUNTIME_CONFIG, update_aws
+
+
+def configure_aws_runtime(access_key: str, secret_key: str, region: str) -> dict:
+    """Configure AWS credentials/region at runtime without server restart."""
+    return update_aws(access_key, secret_key, region)
 
 def _aws_client(service_name: str):
-    region = os.getenv("AWS_REGION", "").strip() or None
-    return boto3.client(service_name, region_name=region)
+    region = RUNTIME_CONFIG["aws"]["region"] or os.getenv("AWS_REGION", "").strip() or None
+    access_key = RUNTIME_CONFIG["aws"]["access_key"] or os.getenv("AWS_ACCESS_KEY_ID", "").strip() or None
+    secret_key = RUNTIME_CONFIG["aws"]["secret_key"] or os.getenv("AWS_SECRET_ACCESS_KEY", "").strip() or None
+
+    return boto3.client(
+        service_name,
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        region_name=region,
+    )
 
 
 def list_ec2_instances(state: str = "running") -> dict:

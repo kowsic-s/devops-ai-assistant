@@ -1,6 +1,7 @@
 # rag.py
 import os
 import glob
+import re
 import chromadb
 from sentence_transformers import SentenceTransformer
 
@@ -98,10 +99,35 @@ def search_runbooks(query: str, top_k: int = 3) -> list:
     chunks   = results["documents"][0]
     metadata = results["metadatas"][0]
 
+    def _sanitize_chunk(text: str) -> str:
+        """Redact sensitive patterns while preserving troubleshooting guidance."""
+        # Remove URLs
+        text = re.sub(r"https?://[^\s)\]]+", "[REDACTED_URL]", text, flags=re.IGNORECASE)
+
+        # Redact IPv4 addresses
+        text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[REDACTED_IP]", text)
+
+        # Redact common secret/token assignments (env, yaml, json-like)
+        text = re.sub(
+            r"(?im)\b(api[_-]?key|access[_-]?key|secret|token|password|passwd|auth[_-]?token)\b\s*[:=]\s*['\"]?[^\s'\"\n]+['\"]?",
+            lambda m: f"{m.group(1)}=[REDACTED]",
+            text,
+        )
+
+        # Redact common bearer/JWT style token strings
+        text = re.sub(r"(?i)\bbearer\s+[a-z0-9._~+/=-]+", "Bearer [REDACTED_TOKEN]", text)
+        text = re.sub(r"\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9._-]{10,}\.[a-zA-Z0-9._-]{10,}\b", "[REDACTED_JWT]", text)
+
+        # Compact extra blank lines created by redaction
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        return text
+
+    sanitized_chunks = [_sanitize_chunk(chunk) for chunk in chunks]
+
     # Return chunks with their source file
     return [
         f"[From {meta['source']}]:\n{chunk}"
-        for chunk, meta in zip(chunks, metadata)
+        for chunk, meta in zip(sanitized_chunks, metadata)
     ]
 
 
